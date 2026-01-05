@@ -1,0 +1,21 @@
+# Django Framework
+Django>=6.0,<7.0
+
+# PostgreSQL Database Adapter (for production)
+psycopg2-binary>=2.9.9
+
+# Excel File Processing
+pandas>=2.2.0
+openpyxl>=3.1.2
+xlrd>=2.0.1
+
+# Firecrawl Agent API (official SDK)
+firecrawl-py>=4.12.0
+requests>=2.31.0
+
+# OpenAI API
+openai>=1.12.0
+
+# Environment Variables Management (optional)
+python-dotenv>=1.0.0
+

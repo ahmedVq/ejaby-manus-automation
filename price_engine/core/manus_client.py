@@ -113,7 +113,7 @@ class ManusClient:
 
             IMPORTANT:
             - If no prices found on websites, market price fields must be null.
-            - Return RAW JSON only. No markdown. No explanations.
+            - Return RAW JSON as a direct response only. No markdown. No explanations. no json files.
             """
             
             # 1. Create Task
@@ -154,30 +154,41 @@ class ManusClient:
             
             # Robust JSON extraction
             try:
-                # Try to find the JSON list
+                # Try to find the JSON list in the result string
+                # We look for the FIRST '[' and LAST ']' to capture the array
                 start_idx = result_json_str.find('[')
                 end_idx = result_json_str.rfind(']')
                 
                 if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
                     clean_content = result_json_str[start_idx:end_idx+1]
                 else:
-                    # Fallback to simple cleanup if no brackets found (unlikely for a list)
-                    clean_content = result_json_str.replace("```json", "").replace("```", "").strip()
+                    # If it's a single object instead of a list (fallback)
+                    start_obj = result_json_str.find('{')
+                    end_obj = result_json_str.rfind('}')
+                    if start_obj != -1 and end_obj != -1 and end_obj > start_obj:
+                        clean_content = result_json_str[start_obj:end_obj+1]
+                    else:
+                        # Fallback to simple cleanup
+                        clean_content = result_json_str.replace("```json", "").replace("```", "").strip()
 
+                logger.info(f"Cleaned content length: {len(clean_content)}")
                 data = json.loads(clean_content)
+                
                 if isinstance(data, list):
                     return data
-                elif isinstance(data, dict) and 'products' in data:
-                    return data['products']
+                elif isinstance(data, dict):
+                    if 'products' in data and isinstance(data['products'], list):
+                        return data['products']
+                    return [data] # Wrap single product dict in a list
                 else:
                     logger.warning("Unexpected JSON structure from Manus")
                     logger.info(f"Parsed data: {data}")
                     return []
             except json.JSONDecodeError as e:
-                logger.error(f"Failed to parse JSON response form Manus: {str(e)}")
-                # Log a snippet of the content that failed to parse (at ERROR level so it shows up)
-                logger.error(f"Raw content snippet (first 500 chars): {result_json_str[:500]}")
-                logger.error(f"Raw content snippet (last 500 chars): {result_json_str[-500:]}")
+                logger.error(f"Failed to parse JSON response from Manus: {str(e)}")
+                # Log a snippet of the content that failed to parse
+                logger.error(f"Raw content snippet (first 200 chars): {result_json_str[:200]}")
+                logger.error(f"Raw content snippet (last 200 chars): {result_json_str[-200:]}")
                 return []
                 
         except Exception as e:
@@ -213,33 +224,52 @@ class ManusClient:
                          logger.warning("Task completed but returned no output list.")
                          return None
                          
-                    # The output is a list of messages. We check the last one.
-                    last_message = output_list[-1]
-                    content_blocks = last_message.get('content', [])
+                    # Manus often sends multiple messages. We scan ALL of them.
+                    # We prioritize file outputs found in any message.
                     
-                    final_text = ""
-                    for block in content_blocks:
-                        # Case 1: Direct text
-                        if block.get('type') == 'output_text':
-                            text = block.get('text', "")
-                            # If text contains JSON-like content (starts with [), append it
-                            # Otherwise it might be just "Task completed".
-                            final_text += text
+                    text_parts = []
+                    file_contents = [] # Store tuple of (priority, content)
 
-                        # Case 2: File Attachment (Manus often returns large JSONs as files)
-                        elif block.get('type') == 'file':
-                             file_url = block.get('url')
-                             logger.info(f"Found file output: {file_url}")
-                             try:
-                                 # Download the file content
-                                 f_resp = requests.get(file_url)
-                                 if f_resp.status_code == 200:
-                                     # Assuming the file contains the JSON
-                                     final_text = f_resp.text
-                                     logger.info(f"Downloaded content from file ({len(final_text)} chars)")
-                             except Exception as e:
-                                 logger.error(f"Failed to download output file: {e}")
+                    for message in output_list:
+                        content_blocks = message.get('content', [])
+                        for block in content_blocks:
+                            # Case 1: File Attachment
+                            if block.get('type') == 'file':
+                                 file_url = block.get('url')
+                                 file_name = block.get('name', '').lower()
+                                 logger.info(f"Found file output in message: {file_name} ({file_url})")
+                                 
+                                 try:
+                                     f_resp = requests.get(file_url)
+                                     if f_resp.status_code == 200:
+                                         content = f_resp.text
+                                         # Higher priority if it ends in .json
+                                         priority = 2 if file_name.endswith('.json') else 1
+                                         file_contents.append((priority, content))
+                                         logger.info(f"Downloaded content from file {file_name} ({len(content)} chars, priority {priority})")
+                                 except Exception as e:
+                                     logger.error(f"Failed to download output file: {e}")
+
+                            # Case 2: Output Text
+                            elif block.get('type') == 'output_text':
+                                text = block.get('text', "")
+                                if text:
+                                    text_parts.append(text)
+
+                    # Logic: If we found files, pick the best one (highest priority, then largest)
+                    if file_contents:
+                        # Sort by priority desc, then length desc
+                        file_contents.sort(key=lambda x: (x[0], len(x[1])), reverse=True)
+                        for _, content in file_contents:
+                            stripped_f = content.strip()
+                            if (stripped_f.startswith('[') and stripped_f.endswith(']')) or \
+                               (stripped_f.startswith('{') and stripped_f.endswith('}')):
+                                return content
+                        
+                        logger.warning("Downloaded files did not look like JSON, falling back to text blocks")
                     
+                    # Combine all text parts from all messages
+                    final_text = "\n".join(text_parts)
                     return final_text
                     
                 elif status == 'failed':

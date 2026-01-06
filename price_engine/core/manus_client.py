@@ -96,7 +96,7 @@ class ManusClient:
             12. SITE PRICES: Return a dictionary 'site_prices' mapping website_name to found price.
 
             OUTPUT FORMAT:
-            Return a JSON array of objects. Order MUST match the input list do not generate a file respond only with json.
+            You MUST return a JSON array of objects. Order MUST match the input list.
             Each object MUST contain:
             - product_title (formatted "weight, name, Country of origin")
             - brand
@@ -113,7 +113,11 @@ class ManusClient:
 
             IMPORTANT:
             - If no prices found on websites, market price fields must be null.
-            - Return RAW JSON as a direct response only. No markdown. No explanations. no json files.
+            - You MUST provide the full JSON array. Never return a summary or empty response.
+            - If you cannot find any information for a product, return the object with null values but do not omit it.
+            - Return RAW JSON only. No markdown. No conversational filler. No explanations.
+            - **DELIVERY RULE**: The JSON array MUST be sent DIRECTLY as plain text in the chat response for automated parsing. 
+            - **PROHIBITED**: ABSOLUTELY NO conversational chat or summaries. NEVER upload files unless the data is physically too large (>5000 chars), in which case you must use a .json file.
             """
             
             # 1. Create Task
@@ -175,14 +179,16 @@ class ManusClient:
                 data = json.loads(clean_content)
                 
                 if isinstance(data, list):
+                    if not data:
+                        logger.warning(f"Manus returned an empty JSON list. Original content length: {len(result_json_str)}")
                     return data
                 elif isinstance(data, dict):
                     if 'products' in data and isinstance(data['products'], list):
                         return data['products']
                     return [data] # Wrap single product dict in a list
                 else:
-                    logger.warning("Unexpected JSON structure from Manus")
-                    logger.info(f"Parsed data: {data}")
+                    logger.warning(f"Unexpected JSON structure from Manus: {type(data)}")
+                    logger.info(f"Raw content snippet (first 1000 chars): {result_json_str[:1000]}")
                     return []
             except json.JSONDecodeError as e:
                 logger.error(f"Failed to parse JSON response from Manus: {str(e)}")
@@ -261,9 +267,9 @@ class ManusClient:
                         # Sort by priority desc, then length desc
                         file_contents.sort(key=lambda x: (x[0], len(x[1])), reverse=True)
                         for _, content in file_contents:
-                            stripped_f = content.strip()
-                            if (stripped_f.startswith('[') and stripped_f.endswith(']')) or \
-                               (stripped_f.startswith('{') and stripped_f.endswith('}')):
+                            # Robust check: Just see if it has some JSON-like markers
+                            # process_products will handle the actual extraction correctly
+                            if '[' in content or '{' in content:
                                 return content
                         
                         logger.warning("Downloaded files did not look like JSON, falling back to text blocks")

@@ -108,10 +108,9 @@ class ProcessingPipeline:
             
             # Parallel Batch Processing
             import concurrent.futures
-            import math
-            
-            MAX_CONCURRENT_WORKERS = 10
-            BATCH_SIZE = math.ceil(len(products) / MAX_CONCURRENT_WORKERS)
+            # Batching Configuration
+            MAX_CONCURRENT_WORKERS = 15
+            BATCH_SIZE = 5
             if BATCH_SIZE < 1:
                 BATCH_SIZE = 1
             

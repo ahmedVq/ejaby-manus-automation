@@ -4,6 +4,7 @@ import logging
 import json
 import time
 import requests
+import re
 from typing import Dict, List, Optional
 from pathlib import Path
 
@@ -96,7 +97,7 @@ class ManusClient:
             12. SITE PRICES: Return a dictionary 'site_prices' mapping website_name to found price.
 
             OUTPUT FORMAT:
-            Return a JSON array of objects. Order MUST match the input list do not generate a file respond only with json.
+            you must return a JSON array of objects. Order MUST match the input list do not generate a file respond only with json.
             Each object MUST contain:
             - product_title (formatted "weight, name, Country of origin")
             - brand
@@ -111,79 +112,153 @@ class ManusClient:
             - item_type ("Match" or "Similar")
             - site_prices (object: website -> price or null)
 
+            ABSOLUTE RULE:
+            - If you cannot find a product, return an object with "status": "not_found"
+            - NEVER omit products
+            - NEVER upload files
+            - NEVER say "JSON delivered below" unless JSON is present
+            - Output ONLY a JSON array, no text
+            
             IMPORTANT:
             - If no prices found on websites, market price fields must be null.
-            - Return RAW JSON as a direct response only. No markdown. No explanations. no json files.
+            - You MUST provide the full JSON array. Never return a summary or empty response.
+            - If you cannot find any information for a product, return the object with null values but do not omit it.
+            - Return RAW JSON only. No markdown. No conversational filler. No explanations.
+            - **DELIVERY RULE**: The JSON array MUST be sent DIRECTLY as plain text in the chat response for automated parsing. 
+            - **CRITICAL**:
+              - DO NOT upload files.
+              - DO NOT use products.json or any file output.
+              - You MUST return the JSON array directly in the chat output_text.
+              - File uploads will be treated as a failure.
+
+            FINAL STEP (MANDATORY):
+            After generating the JSON array, IMMEDIATELY repeat it verbatim as plain text. Do not reference files. Do not say anything else.
             """
             
-            # 1. Create Task
+            # 1. Create Task & Poll with Retry Loop
             create_url = f"{self.BASE_URL}/tasks"
             headers = {
                 "API_KEY": self.api_key,
                 "Content-Type": "application/json"
             }
-            
-            payload = {
-                "prompt": prompt,
-                "agentProfile": "manus-1.6",
-                "task_mode": "agent"
-            }
-            
-            logger.info("Sending task to Manus Agent...")
-            response = requests.post(create_url, headers=headers, json=payload)
-            
-            if response.status_code != 200:
-                logger.error(f"Task creation failed: {response.text}")
-                raise Exception(f"Task creation failed: {response.status_code} {response.text}")
+            result_json_str = None
+            for attempt in range(2):
+                logger.info(f"Manus attempt {attempt+1}/2...")
                 
-            task_data = response.json()
-            task_id = task_data.get('task_id') # Docs say task_id, check actual response if needed
-            if not task_id:
-                # Fallback check
-                task_id = task_data.get('id')
+                payload = {
+                    "prompt": prompt,
+                    "agentProfile": "manus-1.6",
+                    "task_mode": "agent"
+                }
                 
-            logger.info(f"Task created with ID: {task_id}")
-            
-            # 2. Poll for Completion
-            result_json_str = self._poll_task(task_id, headers)
-            if not result_json_str:
-                return []
+                response = requests.post(create_url, headers=headers, json=payload)
+                
+                if response.status_code != 200:
+                    logger.error(f"Task creation failed: {response.text}")
+                    # On first attempt failure of the API itself, we can try one more time
+                    if attempt == 0:
+                        time.sleep(2)
+                        continue
+                    raise Exception(f"Task creation failed: {response.status_code} {response.text}")
+                    
+                task_data = response.json()
+                task_id = task_data.get('task_id') or task_data.get('id')
+                if not task_id:
+                    logger.error(f"No task_id in response: {task_data}")
+                    if attempt == 0: continue
+                    raise Exception("Failed to get task_id from Manus")
+                    
+                logger.info(f"Task created: {task_id}. Polling...")
+                
+                # Poll for result
+                result_json_str = self._poll_task(task_id, headers)
+                
+                # Check for success (presence of JSON markers)
+                if result_json_str and '[' in result_json_str:
+                    break
+                
+                logger.warning(f"Empty or non-JSON Manus output on attempt {attempt+1}. Retrying...")
+                prompt += "\n\nFINAL INSTRUCTION: YOU MUST OUTPUT THE JSON ARRAY NOW."
+                time.sleep(2)
+
+            # Hard failure if still no output
+            if not result_json_str or result_json_str.strip() == "":
+                raise RuntimeError(
+                    "Manus task completed but returned NO JSON output. "
+                    "This is a known Manus agent completion bug."
+                )
                 
             # 3. Parse Result
             logger.info(f"Raw Manus response length: {len(result_json_str)}")
             
             # Robust JSON extraction
             try:
-                # Try to find the JSON list in the result string
-                # We look for the FIRST '[' and LAST ']' to capture the array
-                start_idx = result_json_str.find('[')
-                end_idx = result_json_str.rfind(']')
+                # Strategy: Finding the actual result JSON by searching backwards
+                # This handles cases where the prompt is echoed or multiple JSON-like blocks exist.
+                # We start from the end of the text and look for the LAST valid JSON array.
+                def find_json_array(text):
+                    # 1. Try JSON code blocks first (often the most reliable)
+                    matches = list(re.finditer(r'```(?:json)?\s*(\[.*?\])\s*```', text, re.DOTALL))
+                    if matches:
+                        return matches[-1].group(1)
+                    
+                    # 2. Try searching for brackets from the end
+                    for i in range(len(text)):
+                        # Find potential start of an array from the right
+                        start_pos = text.rfind('[', 0, len(text) - i)
+                        if start_pos == -1:
+                            break
+                        
+                        # Find the furthest matching end bracket
+                        end_pos = text.rfind(']', start_pos)
+                        if end_pos != -1:
+                            segment = text[start_pos:end_pos+1]
+                            try:
+                                candidate = json.loads(segment)
+                                if isinstance(candidate, list) and len(candidate) > 0:
+                                    return segment
+                            except:
+                                continue
+                                
+                    # 3. Last resort: just try to find ANY brackets
+                    s_idx = text.find('[')
+                    e_idx = text.rfind(']')
+                    if s_idx != -1 and e_idx != -1 and e_idx > s_idx:
+                        return text[s_idx:e_idx+1]
+                    return text
                 
-                if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
-                    clean_content = result_json_str[start_idx:end_idx+1]
-                else:
-                    # If it's a single object instead of a list (fallback)
-                    start_obj = result_json_str.find('{')
-                    end_obj = result_json_str.rfind('}')
-                    if start_obj != -1 and end_obj != -1 and end_obj > start_obj:
-                        clean_content = result_json_str[start_obj:end_obj+1]
-                    else:
-                        # Fallback to simple cleanup
-                        clean_content = result_json_str.replace("```json", "").replace("```", "").strip()
+                clean_content = find_json_array(result_json_str)
 
                 logger.info(f"Cleaned content length: {len(clean_content)}")
-                data = json.loads(clean_content)
+                data = json.loads(clean_content.strip())
                 
+                final_products = []
                 if isinstance(data, list):
-                    return data
+                    final_products = data
                 elif isinstance(data, dict):
                     if 'products' in data and isinstance(data['products'], list):
-                        return data['products']
-                    return [data] # Wrap single product dict in a list
+                        final_products = data['products']
+                    else:
+                        final_products = [data] # Wrap single product dict in a list
                 else:
                     logger.warning("Unexpected JSON structure from Manus")
                     logger.info(f"Parsed data: {data}")
                     return []
+                    
+                # Schema Validation
+                REQUIRED_KEYS = {"product_title", "price_after", "site_prices"}
+                valid_products = []
+                for p in final_products:
+                    if isinstance(p, dict) and REQUIRED_KEYS.issubset(p.keys()):
+                        valid_products.append(p)
+                    else:
+                        logger.warning(f"Skipping invalid product object: missing keys {REQUIRED_KEYS - p.keys() if isinstance(p, dict) else 'Not a dict'}")
+                
+                if not valid_products and products:
+                     raise RuntimeError("Manus returned 0 valid items for non-empty batch")
+                     
+                return valid_products
+
             except json.JSONDecodeError as e:
                 logger.error(f"Failed to parse JSON response from Manus: {str(e)}")
                 # Log a snippet of the content that failed to parse
@@ -231,6 +306,11 @@ class ManusClient:
                     file_contents = [] # Store tuple of (priority, content)
 
                     for message in output_list:
+                        # CRITICAL: Only process messages from the assistant
+                        # This prevents the echoed prompt (user/system role) from being parsed
+                        if message.get('role') != 'assistant':
+                            continue
+                            
                         content_blocks = message.get('content', [])
                         for block in content_blocks:
                             # Case 1: File Attachment
@@ -240,23 +320,33 @@ class ManusClient:
                                  logger.info(f"Found file output in message: {file_name} ({file_url})")
                                  
                                  try:
-                                     f_resp = requests.get(file_url)
-                                     if f_resp.status_code == 200:
-                                         content = f_resp.text
-                                         # Higher priority if it ends in .json
-                                         priority = 2 if file_name.endswith('.json') else 1
-                                         file_contents.append((priority, content))
-                                         logger.info(f"Downloaded content from file {file_name} ({len(content)} chars, priority {priority})")
+                                     # Enhanced file download with timeout and validation
+                                     f_resp = requests.get(file_url, timeout=10)
+                                     if f_resp.status_code != 200 or len(f_resp.text.strip()) < 10:
+                                         raise ValueError("Invalid or empty file content")
+                                         
+                                     content = f_resp.text
+                                     # Higher priority if it ends in .json
+                                     priority = 2 if file_name.endswith('.json') else 1
+                                     file_contents.append((priority, content))
+                                     logger.info(f"Downloaded content from file {file_name} ({len(content)} chars, priority {priority})")
                                  except Exception as e:
-                                     logger.error(f"Failed to download output file: {e}")
+                                     logger.warning(f"File output inaccessible. Retrying task: {e}")
+                                     # Returning None here triggers the retry loop in process_products
+                                     return None
 
                             # Case 2: Output Text
                             elif block.get('type') == 'output_text':
-                                text = block.get('text', "")
-                                if text:
-                                    text_parts.append(text)
+                                 text = block.get('text', "")
+                                 if text:
+                                     text_parts.append(text)
 
-                    # Logic: If we found files, pick the best one (highest priority, then largest)
+                    # CRITICAL: Detect file-only completion and force retry
+                    if file_contents and not text_parts:
+                         logger.warning("Manus returned output ONLY as a file. Retrying with text-only enforcement.")
+                         return None # Triggers retry in process_products
+                    
+                    # Logic: If we found files (and some text, or we're allowing them as fallback)
                     if file_contents:
                         # Sort by priority desc, then length desc
                         file_contents.sort(key=lambda x: (x[0], len(x[1])), reverse=True)

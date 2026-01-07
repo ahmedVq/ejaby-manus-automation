@@ -168,6 +168,7 @@ Set via `.env` file or system environment:
 ```bash
 export FIRECRAWL_API_KEY="your_key"
 export OPENAI_API_KEY="your_key"
+export MANUS_API_KEY="your-key"
 export VENDOR_AUTOMATION_FILE="path/to/vendor_automation.xlsx"
 ```
 

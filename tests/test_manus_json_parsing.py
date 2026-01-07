@@ -1,6 +1,7 @@
 
 import json
 import logging
+import re
 
 # Setup minimal logging to match the client
 logging.basicConfig(level=logging.INFO)
@@ -11,25 +12,32 @@ def mock_extract_json(result_json_str):
     Copy of the extraction logic from ManusClient.process_products for testing.
     """
     try:
-        # Try to find the JSON list in the result string
-        # We look for the FIRST '[' and LAST ']' to capture the array
-        start_idx = result_json_str.find('[')
-        end_idx = result_json_str.rfind(']')
+        # Strategy: Finding the actual result JSON by searching backwards
+        def find_json_array(text):
+            # 1. Try JSON code blocks first
+            matches = list(re.finditer(r'```(?:json)?\s*(\[.*?\])\s*```', text, re.DOTALL))
+            if matches:
+                return matches[-1].group(1)
+            
+            # 2. Try searching for brackets from the end
+            for i in range(len(text)):
+                start_pos = text.rfind('[', 0, len(text) - i)
+                if start_pos == -1:
+                    break
+                end_pos = text.rfind(']', start_pos)
+                if end_pos != -1:
+                    segment = text[start_pos:end_pos+1]
+                    try:
+                        candidate = json.loads(segment)
+                        if isinstance(candidate, list) and len(candidate) > 0:
+                            return segment
+                    except:
+                        continue
+            return text
         
-        if start_idx != -1 and end_idx != -1 and end_idx > start_idx:
-            clean_content = result_json_str[start_idx:end_idx+1]
-        else:
-            # If it's a single object instead of a list (fallback)
-            start_obj = result_json_str.find('{')
-            end_obj = result_json_str.rfind('}')
-            if start_obj != -1 and end_obj != -1 and end_obj > start_obj:
-                clean_content = result_json_str[start_obj:end_obj+1]
-            else:
-                # Fallback to simple cleanup
-                clean_content = result_json_str.replace("```json", "").replace("```", "").strip()
-
+        clean_content = find_json_array(result_json_str)
         logger.info(f"Cleaned content length: {len(clean_content)}")
-        data = json.loads(clean_content)
+        data = json.loads(clean_content.strip())
         
         if isinstance(data, list):
             return data
@@ -69,6 +77,11 @@ test_cases = [
         "name": "Text + File-like Content",
         "input": 'Task completed. Output file generated.\n[{"product_title": "A"}, {"product_title": "B"}]',
         "expected": 2
+    },
+    {
+        "name": "Echoed Prompt with Examples",
+        "input": 'PROMPT: you must return a list like [{"title": "example"}]. \n\nRESULT: [{"product_title": "Real Data"}]',
+        "expected": 1
     }
 ]
 
